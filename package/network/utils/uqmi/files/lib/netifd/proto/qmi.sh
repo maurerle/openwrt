@@ -36,7 +36,7 @@ proto_qmi_init_config() {
 proto_qmi_setup() {
 	local interface="$1"
 
-	local connstat dataformat mcc mnc plmn_mode
+	local connstat dataformat mcc mnc plmn_mode registration_state
 	local cid_4 cid_6 pdh_4 pdh_6
 	local dns1_6 dns2_6 gateway_6 ip_6 ip_prefix_length
 	local profile_pdptype profile_id
@@ -273,7 +273,18 @@ proto_qmi_setup() {
 
 	uqmi -s -d "$device" -t 1000 --sync > /dev/null 2>&1
 
-	uqmi -s -d "$device" -t 20000 --network-register > /dev/null 2>&1
+	# Restarting the registration makes some modems (e.g. the ZTE P685M in
+	# the MF289F) drop LTE and stay on GSM. Skip it if the modem is already
+	# registered or searching, unless it is needed to reset an earlier manual
+	# PLMN selection. The loop below restarts the registration if it fails.
+	registration_state=$(uqmi -s -d "$device" -t 1000 --get-serving-system 2>/dev/null | jsonfilter -e "@.registration" 2>/dev/null)
+	[ -n "$plmn" ] || plmn_mode=$(uqmi -s -d "$device" -t 1000 --get-plmn 2>/dev/null | jsonfilter -e "@.mode" 2>/dev/null)
+	if [ "$registration_state" = "registered" -o "$registration_state" = "searching" ] &&
+	   [ -n "$plmn" -o "$plmn_mode" != "manual" ]; then
+		echo "Modem is $registration_state, skipping network registration"
+	else
+		uqmi -s -d "$device" -t 20000 --network-register > /dev/null 2>&1
+	fi
 
 	# PLMN selection must happen after the call to network-register
 	if [ -n "$mcc" -a -n "$mnc" ]; then
@@ -296,7 +307,6 @@ proto_qmi_setup() {
 	sleep 5
 	local registration_timeout=0
 	local serving_system=""
-	local registration_state=""
 	while true; do
 		serving_system="$(uqmi -s -d "$device" -t 1000 --get-serving-system 2>/dev/null)"
 		registration_state=$(echo "$serving_system" | jsonfilter -e "@.registration" 2>/dev/null)
@@ -315,6 +325,9 @@ proto_qmi_setup() {
 				continue
 			fi
 			echo "Network registration failed, registration timeout reached"
+			# Restart a search which does not find a network for the next attempt
+			[ "$registration_state" = "searching" ] && \
+				uqmi -s -d "$device" -t 20000 --network-register > /dev/null 2>&1
 		else
 			# registration_state is 'registration_denied' or 'unknown' or ''
 			echo "Network registration failed (reason: '$registration_state')"
